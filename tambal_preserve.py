@@ -8,9 +8,9 @@ virtualenv GeoNode tanpa Docker). Skrip pendamping tambal-geonode-preserve.sh me
     python tambal_preserve.py tambal-mdb       # pasang tambalan CSW ISO 19115-3 (MDB)
     python tambal_preserve.py pulihkan-unggah  # lepas tambalan unggah metadata; tambalan GeoMDB tetap
     python tambal_preserve.py pulihkan-mdb     # lepas tambalan CSW ISO 19115-3
-    python tambal_preserve.py cek-aman         # status celah keamanan kode GeoNode (K1..K4)
-    python tambal_preserve.py tambal-aman      # pasang tambalan keamanan pada kode yang masih rentan
-    python tambal_preserve.py pulihkan-aman    # lepas tambalan keamanan
+    python tambal_preserve.py cek-aman         # status celah keamanan kode GeoNode (K1..K6) + versi Django
+    python tambal_preserve.py tambal-aman      # tambal kode yang masih rentan + naikkan Django (rilis keamanan)
+    python tambal_preserve.py pulihkan-aman    # lepas tambalan keamanan (Django kembali ke versi asli)
     python tambal_preserve.py pulihkan         # kembalikan kode asli GeoNode (lepas semua tambalan)
 
 1. Tambalan GeoMDB (preserve), GeoNode 4.2.5 s.d. master: geonode/catalogue/models.py menyimpan hasil
@@ -32,8 +32,10 @@ virtualenv GeoNode tanpa Docker). Skrip pendamping tambal-geonode-preserve.sh me
 4. Tambalan keamanan, GeoNode 4.x – 5.1.x: memasang geonode/security/geomdb_aman.py (dari geomdb_aman.py / variabel
    GEOMDB_AMAN_MODUL) beserta baris pemanggil bertanda "# geomdb-aman", HANYA pada kode yang masih rentan
    (perbaikan resmi GeoNode dibawa mundur): K1 injeksi perintah ogr2ogr lewat nama layer, K2 SSRF pendaftaran
-   layanan & /proxy, K3 XML/SLD unggahan berisi DTD/XSLT/skrip, K4 XSS di isian HTML metadata. GeoNode 4.x: kode
-   unggahan ada di paket "importer" (geonode-importer), juga ditambal.
+   layanan & /proxy, K3 XML/SLD unggahan berisi DTD/XSLT/skrip, K4 XSS di isian HTML metadata, K5 path traversal
+   tautan aset, K6 pembuatan dokumen lewat API (doc_url/file_path). GeoNode 4.x: kode unggahan ada di paket "importer"
+   (geonode-importer), juga ditambal. Django yang tertinggal rilis keamanan serinya dinaikkan lewat pip
+   (versi asli dicatat di sys.prefix dan dikembalikan oleh pulihkan-aman; lewati dengan GEOMDB_LEWATI_DJANGO=1).
 
 Kode keluar: 0 berhasil / sudah sesuai · 1 galat · 2 kode tidak dikenali, tidak diubah · 3 tambalan GeoMDB belum
 terpasang (hanya pada cek)
@@ -72,6 +74,15 @@ TANDA_AMAN = "# geomdb-aman"
 MODUL_AMAN = "geomdb_aman.py"
 CADANGAN_AMAN = ".geomdb-aman-asli"
 IMPOR_AMAN = "from geonode.security import geomdb_aman"
+
+# Rilis keamanan Django terakhir per seri yang masih didukung (per 2026-12-02: 5.2.20 / 6.0.11 / 6.1.4). Django 5.2.19
+# & 5.2.20 menutup 13 celah, a.l. SQL injection di lookup __range/__in (CVE-2026-132092), penulisan berkas lewat
+# RasterField (CVE-2026-124827), SSRF lewat "crs" GeoJSON (CVE-2026-111362). GeoNode 5.1.1 membawa 5.2.18.
+# PERBARUI saat Django merilis perbaikan keamanan berikutnya (djangoproject.com/weblog).
+DJANGO_AMAN = {"5.2": "5.2.20", "6.0": "6.0.11", "6.1": "6.1.4"}
+DJANGO_EOL = ("3.2", "4.0", "4.1", "4.2", "5.0", "5.1")  # tanpa perbaikan keamanan lagi (4.2 LTS berakhir April 2026)
+# Versi Django sebelum dinaikkan tambal-aman, di lingkungan Python (sys.prefix) seperti penanda saxonche.
+PENANDA_DJANGO = "geomdb-django-asli.txt"
 
 
 def lokasi():
@@ -174,7 +185,7 @@ class Bagian:
         self.pulih = pulih or (jangkar[0] if cara == "ganti" else None)
         self.ciri = ciri  # jangkar wajib berada di fungsi pembuat record CSW (lihat CIRI)
         self.akar = akar  # paket Python tempat `berkas` berada (GeoNode 4.x: unggahan ada di paket "importer")
-        self.kelompok = kelompok  # tambalan keamanan: K1..K4
+        self.kelompok = kelompok  # tambalan keamanan: K1..K6
         self.diperbaiki = diperbaiki  # (berkas relatif thd akar, teks) penanda GeoNode sudah memperbaikinya sendiri
 
     def blok(self):
@@ -333,16 +344,29 @@ BAGIAN_AMAN = [
     _aman("base/models.py", "sesudah", ["def save(self, notify=False, *args, **kwargs):"],
           ["    " + IMPOR_AMAN, "    geomdb_aman.bersihkan_resource(self)"],
           "K4", ("metadata/handlers/meta.py", "_sanitize_string")),
+    # K5 path traversal tautan aset (GeoNode 4.4 – 5.0.2): cek lama hanya menolak "/../", sehingga "../" di depan dan
+    # jalur absolut lolos ke os.path.join. Resmi (5.0.3): realpath + commonpath sesudah baris yang sama.
+    _aman("assets/local.py", "sesudah", ["localfile = os.path.join(dir0, path)"],
+          [IMPOR_AMAN, "if not geomdb_aman.di_dalam_folder(dir0, localfile):",
+           '    logger.warning(f"Tentative path traversal for asset {asset.id}")',
+           '    return HttpResponse(f"File not found for asset {asset.id}", status=400)'],
+          "K5", ("assets/local.py", "os.path.commonpath([realassetpath, localfile])")),
+    # K6 API dokumen: POST/PUT dimatikan seperti GeoNode 5.0.3 (perform_create menerima doc_url dan file_path di server)
+    _aman("documents/api/views.py", "ganti", ['http_method_names = ["get", "patch", "put", "post"]'],
+          ['http_method_names = ["get", "patch"]'],
+          "K6", ("documents/api/views.py", 'http_method_names = ["get", "patch"]')),
 ]
 
 KELOMPOK_AMAN = {
-    "K1": "injeksi perintah lewat nama layer unggahan (CVE-2026-33050)",
-    "K2": "SSRF lewat pendaftaran layanan & /proxy (CVE-2026-39922)",
-    "K3": "XML/SLD unggahan berisi DTD, XSLT, atau skrip",
-    "K4": "XSS tersimpan di abstrak & isian HTML metadata (CVE-2026-55649)",
+    "K1": "injeksi perintah lewat nama layer upload (CVE-2026-33050)",
+    "K2": "SSRF lewat registrasi service & /proxy (CVE-2026-39922)",
+    "K3": "XML/SLD upload berisi DTD, XSLT, atau script",
+    "K4": "XSS tersimpan di abstrak & field HTML metadata (CVE-2026-55649)",
+    "K5": "path traversal link aset - baca file aset user lain (CVE-2026-65830)",
+    "K6": "pembuatan dokumen lewat API: SSRF doc_url & file server (GHSA-hw9r-6m78-w6h3)",
 }
 
-UNGGAH = Paket("unggah metadata", BAGIAN_UNGGAH, MODUL, "GEOMDB_MODUL", CADANGAN_UNGGAH)
+UNGGAH = Paket("upload metadata", BAGIAN_UNGGAH, MODUL, "GEOMDB_MODUL", CADANGAN_UNGGAH)
 AMAN = Paket("keamanan", BAGIAN_AMAN, MODUL_AMAN, "GEOMDB_AMAN_MODUL", CADANGAN_AMAN, sub="security")
 MDB = Paket("CSW ISO 19115-3", BAGIAN_MDB, MODUL_MDB, "GEOMDB_MDB_MODUL", CADANGAN_MDB,
             folder=FOLDER_MDB, sumber_folder="xslt-mdb", env_folder="GEOMDB_XSLT")
@@ -429,12 +453,12 @@ def keadaan_unggah():
 def ringkasan(pk, bagian, modul):
     nilai = {k for _, k in bagian}
     if nilai == {"sudah"}:
-        return "SUDAH ditambal" + (" (%s perlu diperbarui)" % " / ".join(filter(None, [pk.modul, pk.folder]))
+        return "SUDAH di-patch" + (" (%s perlu di-update)" % " / ".join(filter(None, [pk.modul, pk.folder]))
                                    if modul != "sudah" else "") + "."
     if nilai == {"belum"}:
-        return "BELUM ditambal."
+        return "BELUM di-patch."
     if "tidak-ada" in nilai and nilai <= {"tidak-ada", "belum"}:
-        return "tidak bisa dipasang: butuh GeoNode 5.x (berkas tidak ada: %s)." % ", ".join(
+        return "tidak bisa dipasang: butuh GeoNode 5.x (file tidak ada: %s)." % ", ".join(
             sorted({b.berkas for b, k in bagian if k == "tidak-ada"}))
     rinci = ", ".join("%s=%s" % (b.berkas, k) for b, k in bagian)
     return "SEBAGIAN / tidak dikenali (%s)." % rinci
@@ -479,6 +503,39 @@ def _salin_folder(sumber, tujuan):
         raise
 
 
+def _pemakai_lain(pk, baris_impor):
+    """File Python lain yang masih memuat `baris_impor` (mis. dipasang versi alat ini yang lebih baru). Selama ada,
+    modul pk tidak boleh dihapus: tanpa modul itu GeoNode gagal memuat file tersebut. Yang diperiksa hanya paket
+    GeoNode (nama berawalan geonode/importer), satu-satunya tempat alat ini memasang patch."""
+    import site
+    akar = {os.path.dirname(paket())}
+    try:
+        akar.update(site.getsitepackages())
+    except AttributeError:  # virtualenv lama tanpa getsitepackages
+        pass
+    paket_gn = set()
+    for a in akar:
+        try:
+            paket_gn.update(os.path.join(a, n) for n in os.listdir(a) if n.startswith(("geonode", "importer")))
+        except OSError:
+            pass
+    cari, tujuan, hasil = baris_impor.encode(), os.path.realpath(pk.tujuan_modul()), set()
+    for a in sorted(p for p in paket_gn if os.path.isdir(p)):
+        for d, sub, berkas in os.walk(a):
+            sub[:] = [s for s in sub if s != "__pycache__"]
+            for nama in berkas:
+                jalur = os.path.join(d, nama)
+                if not nama.endswith(".py") or os.path.realpath(jalur) == tujuan:
+                    continue
+                try:
+                    with open(jalur, "rb") as fh:
+                        if cari in fh.read():
+                            hasil.add(jalur)
+                except OSError:
+                    pass
+    return sorted(hasil)
+
+
 def _hapus_modul(pk):
     """Hapus modul, folder & .pyc-nya. Kembalian: daftar jalur yang dihapus."""
     dihapus = []
@@ -502,16 +559,16 @@ def pasang(pk):
         return 2
     sumber, sumber_folder = _sumber_modul(pk), _sumber_folder(pk)
     if not sumber:
-        print("GALAT: %s tidak ditemukan (letakkan di sebelah skrip ini atau isi variabel %s)." % (pk.modul, pk.env_modul))
+        print("ERROR: %s tidak ditemukan (letakkan di sebelah script ini atau isi variabel %s)." % (pk.modul, pk.env_modul))
         return 1
     if pk.folder and not sumber_folder:
-        print("GALAT: folder %s tidak ditemukan (letakkan di sebelah skrip ini atau isi variabel %s)."
+        print("ERROR: folder %s tidak ditemukan (letakkan di sebelah script ini atau isi variabel %s)."
               % (pk.sumber_folder, pk.env_folder))
         return 1
     bagian, modul = keadaan(pk)
     asing = [(b, k) for b, k in bagian if k not in ("sudah", "belum")]
     if asing:
-        print("Tambalan %s %s Tidak ada yang diubah." % (pk.nama, ringkasan(pk, bagian, modul)))
+        print("Patch %s %s Tidak ada yang diubah." % (pk.nama, ringkasan(pk, bagian, modul)))
         return 2
     saxonche_baru = False
     if pk is MDB:
@@ -528,8 +585,8 @@ def pasang(pk):
             _salin_folder(sumber_folder, tujuan_folder)
         _tulis(tujuan, _baca(sumber))
     if all(k == "sudah" for _, k in bagian):
-        print("Diperbarui: %s" % ", ".join(filter(None, [tujuan, tujuan_folder])) if modul != "sudah"
-              else "Tambalan %s sudah terpasang - tidak ada yang diubah." % pk.nama)
+        print("Di-update: %s" % ", ".join(filter(None, [tujuan, tujuan_folder])) if modul != "sudah"
+              else "Patch %s sudah terpasang - tidak ada yang diubah." % pk.nama)
         return 0
     berkas = _berkas(pk)
     perubahan = {}
@@ -548,8 +605,8 @@ def pasang(pk):
     if any(k != "sudah" for _, k in bagian) or modul != "sudah":
         print("Verifikasi gagal: %s" % ringkasan(pk, bagian, modul))
         return 1
-    print("Ditambal (%s): %s" % (pk.nama, ", ".join(sorted(os.path.relpath(j, paket()) for j in perubahan))))
-    print("Modul: %s%s. Asli dicadangkan sebagai *%s" % (
+    print("Di-patch (%s): %s" % (pk.nama, ", ".join(sorted(os.path.relpath(j, paket()) for j in perubahan))))
+    print("Modul: %s%s. Asli di-backup sebagai *%s" % (
         tujuan, " + folder %s" % tujuan_folder if tujuan_folder else "", pk.cadangan))
     return 0
 
@@ -574,7 +631,7 @@ def lepas(pk, pulih_katalog=BARU):
     if perubahan:
         print("Dilepas (%s): %s" % (pk.nama, ", ".join(sorted(os.path.relpath(j, paket()) for j in perubahan))))
     elif not saxonche_dilepas and not any(k == "tidak-dikenali" for _, k in sisa):
-        print("Tambalan %s tidak terpasang - tidak ada yang dilepas." % pk.nama)
+        print("Patch %s tidak terpasang - tidak ada yang dilepas." % pk.nama)
     asing = [(b, k) for b, k in sisa if k == "tidak-dikenali"]
     if asing:
         print("Tidak dikenali, dibiarkan: %s" % ", ".join(b.berkas for b, _ in asing))
@@ -596,7 +653,7 @@ def lepas_saxonche():
         print("Paket saxonche gagal dilepas (dibiarkan): %s" % (hasil.stderr or hasil.stdout).strip()[-300:])
         return False
     os.remove(penanda_saxonche())
-    print("Paket saxonche (dipasang oleh tambalan ini) dilepas.")
+    print("Paket saxonche (dipasang oleh patch ini) dilepas.")
     return True
 
 
@@ -630,29 +687,175 @@ def keadaan_aman():
     return hasil, modul
 
 
+def _versi_tuple(v):
+    """'5.2.18' / '5.0.0-dev' / '5.2.20rc1' → (5, 2, 18) ...; () bila tidak terbaca."""
+    return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+
+
+def _versi_paket(nama):
+    try:
+        from importlib.metadata import version
+        return version(nama)
+    except Exception:  # noqa: BLE001 — paket tidak ada / metadata rusak
+        return None
+
+
+def penanda_django():
+    return os.path.join(sys.prefix, PENANDA_DJANGO)
+
+
+def django_asli():
+    """Versi Django sebelum dinaikkan tambal-aman; None bila Django tidak pernah dinaikkan di lingkungan ini."""
+    try:
+        return _baca(penanda_django()).strip() or None
+    except OSError:
+        return None
+
+
+def keadaan_django():
+    """(versi, status, target). status: aman | rentan | eol | tidak-dikenal | tidak-ada."""
+    v = _versi_paket("Django")
+    if not v:
+        return None, "tidak-ada", None
+    seri = ".".join(v.split(".")[:2])
+    if seri in DJANGO_EOL:
+        return v, "eol", None
+    target = DJANGO_AMAN.get(seri)
+    if not target:
+        return v, "tidak-dikenal", None
+    return v, ("rentan" if _versi_tuple(v) < _versi_tuple(target) else "aman"), target
+
+
+def ringkasan_django():
+    v, st, target = keadaan_django()
+    if st == "tidak-ada":
+        return None
+    if st == "rentan":
+        teks = "RENTAN - tertinggal rilis keamanan Django %s (menu 3 Amankan server / tambal-aman)" % target
+    elif st == "eol":
+        teks = ("seri %s sudah END-OF-LIFE - tidak ada lagi perbaikan keamanan Django; upgrade GeoNode ke 5.x"
+                % ".".join(v.split(".")[:2]))
+    elif st == "tidak-dikenal":
+        teks = "seri ini belum dikenal alat ini - periksa rilis keamanan Django sendiri"
+    else:
+        asli = django_asli()
+        teks = ("DI-UPDATE GeoMDB (asli %s)" % asli) if asli and asli != v else "aman (rilis keamanan terbaru serinya)"
+    return "  Django %s: %s" % (v, teks)
+
+
+def celah_lain():
+    """Celah resmi GeoNode yang TIDAK bisa ditambal alat ini pada versi yang terpasang (perbaikannya: upgrade)."""
+    hasil = []
+    v = _versi_tuple(versi_geonode())
+    if v and v < (5, 0, 3):
+        hasil.append("GHSA-fqpv-mq26-pr4j upload dokumen: pemeriksaan jenis file bisa dilewati, file berbahaya "
+                     "tersimpan & tersaji (diperbaiki 5.0.3)")
+    mc = _versi_paket("django-geonode-mapstore-client")
+    t = _versi_tuple(mc)
+    if t and (t < (4, 4, 5) or (5, 0, 0) <= t < (5, 0, 2)):
+        hasil.append("GHSA-7vj5-f7gq-96m5 XSS di GeoStory, mapstore-client %s (diperbaiki 4.4.5 / 5.0.2)" % mc)
+    return hasil
+
+
+def ada_celah_aman():
+    """True bila masih ada celah terbuka: kode rentan, Django tertinggal/EOL, atau celah yang tak bisa ditambal."""
+    return (any(k == "belum" for _, k in keadaan_aman()[0]) or keadaan_django()[1] in ("rentan", "eol")
+            or bool(celah_lain()))
+
+
 def ringkasan_aman(bagian, modul):
-    """Satu baris per kelompok K1..K4."""
+    """Satu baris per kelompok K1..K6, lalu Django dan celah yang tidak bisa ditambal."""
     baris = []
     for kode, nama in KELOMPOK_AMAN.items():
         nilai = {k for b, k in bagian if b.kelompok == kode}
         if "belum" in nilai:
-            st = "RENTAN - bisa ditambal (menu 9)"
+            st = "RENTAN - bisa di-patch (menu 3 Amankan server / tambal-aman)"
         elif "tidak-dikenali" in nilai:
-            st = "kode tidak dikenali - periksa manual / perbarui GeoNode"
+            st = "kode tidak dikenali - periksa manual / update GeoNode"
         elif "sudah" in nilai:
-            st = "DITAMBAL GeoMDB" + (" (modul perlu diperbarui)" if modul != "sudah" else "")
+            st = "DI-PATCH GeoMDB" + (" (modul perlu di-update)" if modul != "sudah" else "")
         elif "diperbaiki" in nilai:
             st = "aman (sudah diperbaiki di GeoNode versi ini)"
         else:
             st = "tidak berlaku untuk versi ini"
         baris.append("  %s %s: %s" % (kode, nama, st))
+    dj = ringkasan_django()
+    if dj:
+        baris.append(dj)
+    lain = celah_lain()
+    if lain:
+        baris.append("  Tidak bisa di-patch alat ini (perbaikannya: upgrade GeoNode ke 5.1.1):")
+        baris.extend("    - " + x for x in lain)
     return "\n".join(baris)
 
 
+def _django_terpasang():
+    """Versi Django yang terbaca proses Python BARU (setelah pip), atau None."""
+    hasil = subprocess.run([sys.executable, "-c", "import django; print(django.get_version())"],
+                           capture_output=True, text=True)
+    return hasil.stdout.strip() if hasil.returncode == 0 else None
+
+
+def _pip_django(versi):
+    return subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--no-cache-dir",
+                           "--disable-pip-version-check", "Django==%s" % versi], capture_output=True, text=True)
+
+
+def perbarui_django():
+    """Naikkan Django ke rilis keamanan terbaru SERI yang sama (pip --no-deps; paket lain tidak disentuh).
+    Kembalian: kode keluar (0 berhasil / tidak perlu, 1 gagal)."""
+    v, st, target = keadaan_django()
+    if st != "rentan":
+        return 0
+    if os.environ.get("GEOMDB_LEWATI_DJANGO"):
+        print("Django %s tertinggal rilis keamanan (%s), dilewati karena GEOMDB_LEWATI_DJANGO." % (v, target))
+        return 0
+    print("Meng-update Django %s -> %s (pip; rilis keamanan seri yang sama) ..." % (v, target))
+    hasil = _pip_django(target)
+    if hasil.returncode:
+        print("PERINGATAN: Django tidak di-update - pip gagal:\n%s" % (hasil.stderr or hasil.stdout).strip()[-600:])
+        print("Server tanpa internet: download wheel-nya di komputer lain (pip download Django==%s --no-deps), salin ke "
+              "container, lalu pip install file .whl itu. Lewati langkah ini dengan GEOMDB_LEWATI_DJANGO=1." % target)
+        return 1
+    baru = _django_terpasang()
+    if baru != target:
+        _pip_django(v)
+        print("ERROR: sesudah pip, Django terbaca %s (bukan %s) - di-rollback ke %s." % (baru, target, v))
+        return 1
+    if not django_asli():  # versi asli GeoNode dicatat sekali saja (pembaruan berikutnya tetap kembali ke sana)
+        with open(penanda_django(), "w", encoding="utf-8") as fh:
+            fh.write(v + "\n")
+    print("Di-update: Django %s -> %s (asli dicatat di %s)" % (v, target, penanda_django()))
+    return 0
+
+
+def lepas_django():
+    """Kembalikan Django ke versi sebelum tambal-aman. Kembalian: (kode keluar, ada perubahan)."""
+    asli = django_asli()
+    if not asli:
+        return 0, False
+    if _versi_paket("Django") != asli:
+        hasil = _pip_django(asli)
+        if hasil.returncode or _django_terpasang() != asli:
+            print("Django gagal di-rollback ke %s (dibiarkan): %s" % (asli, (hasil.stderr or hasil.stdout).strip()[-300:]))
+            return 1, False
+    os.remove(penanda_django())
+    print("Dilepas: Django kembali ke %s (versi bawaan GeoNode)." % asli)
+    return 0, True
+
+
 def pasang_aman():
+    kode = _pasang_kode_aman()
+    if kode != 1:  # kode GeoNode tertambal (atau tidak perlu): lanjut ke Django
+        kode = perbarui_django() or kode
+    print(ringkasan_aman(*keadaan_aman()))
+    return kode
+
+
+def _pasang_kode_aman():
     sumber = _sumber_modul(AMAN)
     if not sumber:
-        print("GALAT: %s tidak ditemukan (letakkan di sebelah skrip ini atau isi variabel %s)."
+        print("ERROR: %s tidak ditemukan (letakkan di sebelah script ini atau isi variabel %s)."
               % (AMAN.modul, AMAN.env_modul))
         return 1
     bagian, modul = keadaan_aman()
@@ -663,9 +866,8 @@ def pasang_aman():
     if perlu_modul and modul != "sudah":  # modul dulu: baris yang dipasang sesudahnya mengimpornya
         _tulis(tujuan, _baca(sumber))
     if not belum:
-        print("Diperbarui: %s" % tujuan if perlu_modul and modul != "sudah"
-              else "Tidak ada kode rentan yang bisa ditambal di GeoNode ini - tidak ada yang diubah.")
-        print(ringkasan_aman(*keadaan_aman()))
+        print("Di-update: %s" % tujuan if perlu_modul and modul != "sudah"
+              else "Tidak ada kode rentan yang bisa di-patch di GeoNode ini - tidak ada yang diubah.")
         return 0
     berkas, perubahan = {}, {}
     for b in belum:
@@ -687,17 +889,16 @@ def pasang_aman():
             _tulis(jalur, lama)
         if baru_dibuat:
             _hapus_modul(AMAN)
-        print("Verifikasi gagal: %s - semua berkas dikembalikan, tidak ada yang diubah." % ", ".join(
+        print("Verifikasi gagal: %s - semua file di-rollback, tidak ada yang diubah." % ", ".join(
             b.berkas for b in gagal))
         return 1
-    print("Ditambal (keamanan): %s" % ", ".join(sorted(perubahan)))
-    print("Modul: %s. Asli dicadangkan sebagai *%s" % (tujuan, CADANGAN_AMAN))
-    print(ringkasan_aman(*keadaan_aman()))
+    print("Di-patch (keamanan): %s" % ", ".join(sorted(perubahan)))
+    print("Modul: %s. Asli di-backup sebagai *%s" % (tujuan, CADANGAN_AMAN))
     return 0
 
 
 def lepas_aman():
-    """Lepas tambalan keamanan yang terpasang. Kembalian: (kode keluar, ada perubahan)."""
+    """Lepas tambalan keamanan yang terpasang (kode + Django). Kembalian: (kode keluar, ada perubahan)."""
     bagian, _ = keadaan_aman()
     berkas, perubahan = {}, {}
     for b, k in bagian:
@@ -711,13 +912,19 @@ def lepas_aman():
     _simpan_semua({j: tuple(v) for j, v in perubahan.items()}, None)
     sisa, _ = keadaan_aman()
     if not any(k == "sudah" for _, k in sisa):
-        for jalur in _hapus_modul(AMAN):
-            perubahan.setdefault(jalur, None)
+        lain = _pemakai_lain(AMAN, IMPOR_AMAN + "  " + TANDA_AMAN)
+        if lain:
+            print("Modul %s dibiarkan: masih diimpor oleh %s (patch dari versi alat ini yang lebih baru; lepas "
+                  "dengan versi itu)." % (AMAN.tujuan_modul(), ", ".join(lain)))
+        else:
+            for jalur in _hapus_modul(AMAN):
+                perubahan.setdefault(jalur, None)
     if perubahan:
         print("Dilepas (keamanan): %s" % ", ".join(sorted(perubahan)))
-    else:
-        print("Tambalan keamanan tidak terpasang - tidak ada yang dilepas.")
-    return 0, bool(perubahan)
+    kode_dj, django_berubah = lepas_django()
+    if not perubahan and not django_berubah and not kode_dj:
+        print("Patch keamanan tidak terpasang - tidak ada yang dilepas.")
+    return kode_dj, bool(perubahan) or django_berubah
 
 
 def tambal_unggah():
@@ -755,7 +962,7 @@ def _uji_saxon(xsl):
     if hasil.returncode == 0:
         return True, hasil.stdout.strip()
     if hasil.returncode < 0:
-        return False, "proses uji Saxon mati oleh sinyal %d (CPU/OS tidak didukung pustaka native saxonche?)" % (
+        return False, "proses uji Saxon mati oleh sinyal %d (CPU/OS tidak didukung library native saxonche?)" % (
             -hasil.returncode)
     return False, (hasil.stderr or hasil.stdout).strip()[-500:]
 
@@ -772,23 +979,23 @@ def prasyarat_mdb(sumber_folder):
     xsl = os.path.join(sumber_folder, "geomdb-ke-mdb.xsl")
     baru = False
     if importlib.util.find_spec("saxonche") is None:
-        print("Memasang %s (Saxon-HE, pemroses XSLT 2.0; unduhan sekitar 40 MB) ..." % SAXONCHE)
+        print("Memasang %s (Saxon-HE, pemroses XSLT 2.0; download sekitar 40 MB) ..." % SAXONCHE)
         hasil = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-cache-dir",
                                 "--disable-pip-version-check", SAXONCHE], capture_output=True, text=True)
         if hasil.returncode:
-            print("GALAT: pip gagal memasang %s:\n%s" % (SAXONCHE, (hasil.stderr or hasil.stdout).strip()[-800:]))
-            print("Server tanpa internet: unduh wheel-nya di komputer lain (pip download %s --only-binary=:all: "
-                  "--platform manylinux_2_24_x86_64 --python-version <versi python GeoNode>), salin ke kontainer, "
-                  "lalu pip install berkas .whl itu dan ulangi penambalan." % SAXONCHE)
+            print("ERROR: pip gagal memasang %s:\n%s" % (SAXONCHE, (hasil.stderr or hasil.stdout).strip()[-800:]))
+            print("Server tanpa internet: download wheel-nya di komputer lain (pip download %s --only-binary=:all: "
+                  "--platform manylinux_2_24_x86_64 --python-version <versi python GeoNode>), salin ke container, "
+                  "lalu pip install file .whl itu dan ulangi patching." % SAXONCHE)
             return 1, False
         importlib.invalidate_caches()
         baru = True
     ok, info = _uji_saxon(xsl)
     if not ok:
-        print("GALAT: Saxon tidak berfungsi di sini: %s" % info)
+        print("ERROR: Saxon tidak berfungsi di sini: %s" % info)
         if baru:
             subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "saxonche"], capture_output=True)
-        print("Tambalan CSW ISO 19115-3 tidak dipasang; tidak ada kode GeoNode yang diubah.")
+        print("Patch CSW ISO 19115-3 tidak dipasang; tidak ada kode GeoNode yang diubah.")
         return 1, False
     print("Saxon berfungsi: %s" % info)
     return 0, baru
@@ -800,24 +1007,24 @@ def main(aksi):
     st = status(teks)
     print("GeoNode %s | %s" % (versi_geonode(), jalur))
     if aksi == "cek":
-        print("Tambalan GeoMDB (preserve): " + {
-            "belum": "BELUM ditambal - preserve akan merusak record CSW.",
-            "sudah": "SUDAH ditambal.",
-            "sudah-unggah": "SUDAH ditambal (bagian dari tambalan unggah).",
+        print("Patch GeoMDB (preserve): " + {
+            "belum": "BELUM di-patch - preserve akan merusak record CSW.",
+            "sudah": "SUDAH di-patch.",
+            "sudah-unggah": "SUDAH di-patch (bagian dari patch upload).",
             "tidak-dikenali": "Kode tidak dikenali (mungkin GeoNode sudah memperbaikinya) - tidak perlu/tidak bisa "
-                              "ditambal otomatis."}[st])
-        print("Tambalan unggah metadata: " + ringkasan(UNGGAH, *keadaan(UNGGAH)))
+                              "di-patch otomatis."}[st])
+        print("Patch upload metadata: " + ringkasan(UNGGAH, *keadaan(UNGGAH)))
         bagian, modul = keadaan(MDB)
         if not ada_profil_mdb() and not any(k == "sudah" for _, k in bagian):
-            print("Tambalan CSW ISO 19115-3 (MDB): tidak bisa dipasang: butuh GeoNode 5.x (pycsw 3).")
+            print("Patch CSW ISO 19115-3 (MDB): tidak bisa dipasang: butuh GeoNode 5.x (pycsw 3).")
         else:
             saxonche = "terpasang" if importlib.util.find_spec("saxonche") else "TIDAK terpasang"
-            print("Tambalan CSW ISO 19115-3 (MDB): %s Paket saxonche %s." % (ringkasan(MDB, bagian, modul), saxonche))
+            print("Patch CSW ISO 19115-3 (MDB): %s Paket saxonche %s." % (ringkasan(MDB, bagian, modul), saxonche))
         print("Keamanan (celah kode GeoNode):\n" + ringkasan_aman(*keadaan_aman()))
         return {"belum": 3, "sudah": 0, "sudah-unggah": 0, "tidak-dikenali": 2}[st]
     if aksi == "cek-aman":
         print("Keamanan (celah kode GeoNode):\n" + ringkasan_aman(*keadaan_aman()))
-        return 3 if any(k == "belum" for _, k in keadaan_aman()[0]) else 0
+        return 3 if ada_celah_aman() else 0
     if aksi == "tambal-aman":
         return pasang_aman()
     if aksi == "pulihkan-aman":
@@ -835,22 +1042,22 @@ def main(aksi):
         # di venv masing-masing — penandanya tetap diperiksa di sini.
         kode_mdb, _ = lepas(MDB) if any(k == "sudah" for _, k in keadaan(MDB)[0]) or os.path.isfile(
             MDB.tujuan_modul()) or os.path.isfile(penanda_saxonche()) else (0, False)
-        if any(k == "sudah" for _, k in keadaan_aman()[0]) or os.path.isfile(AMAN.tujuan_modul()):
+        if any(k == "sudah" for _, k in keadaan_aman()[0]) or os.path.isfile(AMAN.tujuan_modul()) or django_asli():
             kode_mdb = lepas_aman()[0] or kode_mdb
     if st == "tidak-dikenali":
         print("Kode tidak dikenali - tidak diubah.")
         return 2
     if aksi == "tambal":
         if st in ("sudah", "sudah-unggah"):
-            print("Sudah ditambal - tidak ada yang diubah.")
+            print("Sudah di-patch - tidak ada yang diubah.")
             return 0
         shutil.copy2(jalur, jalur + CADANGAN)  # berkas asli saat ini (diperbarui tiap kali menambal)
         _tulis(jalur, _ganti(teks, LAMA, BARU))
         if status(_baca(jalur)) != "sudah":
             shutil.copy2(jalur + CADANGAN, jalur)
-            print("Verifikasi gagal - berkas asli dikembalikan.")
+            print("Verifikasi gagal - file asli di-rollback.")
             return 1
-        print("Ditambal. Asli dicadangkan di %s" % (jalur + CADANGAN))
+        print("Di-patch. Asli di-backup di %s" % (jalur + CADANGAN))
         return 0
     if aksi == "pulihkan":
         kode, berubah = lepas(UNGGAH, pulih_katalog=LAMA) if st == "sudah-unggah" else (0, False)
@@ -864,9 +1071,9 @@ def main(aksi):
             print("Verifikasi gagal.")
             return 1
         if berubah:
-            print("Kode asli GeoNode dikembalikan.")
+            print("Kode asli GeoNode di-restore.")
         else:
-            print("Belum ditambal - tidak ada yang dikembalikan.")
+            print("Belum di-patch - tidak ada yang di-rollback.")
         # sisa tambalan unggah di berkas lain (bila catalogue/models.py tak lagi memuatnya)
         if any(k == "sudah" for _, k in keadaan(UNGGAH)[0]):
             kode, _ = lepas(UNGGAH)
@@ -880,5 +1087,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1] if len(sys.argv) > 1 else "cek"))
     except (OSError, RuntimeError, SyntaxError) as e:
-        print("GALAT: %s" % e)
+        print("ERROR: %s" % e)
         sys.exit(1)

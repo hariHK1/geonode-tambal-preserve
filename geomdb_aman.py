@@ -11,6 +11,11 @@ Dipasang oleh tambal_preserve.py (perintah tambal-aman) sebagai geonode/security
       elemen skrip, atribut on*, URI javascript: (setara assert_safe_xml, GeoNode 5.1.1).
   K4  XSS tersimpan di abstrak & isian HTML lain (GHSA-r4hm-p9f9-fj9v / CVE-2026-55649; resmi: GeoNode 5.0.3):
       HTML dibersihkan dengan daftar tag aman saat sumber daya disimpan.
+  K5  path traversal di tautan aset /api/v2/assets/<pk>/link/<path> (GHSA-q88x-rvm8-wxp4 / CVE-2026-65830; resmi:
+      GeoNode 5.0.3): berkas yang diminta harus berada di dalam folder aset itu (realpath + commonpath).
+  K6  API dokumen: pembuatan (POST) dan penggantian (PUT) lewat /api/v2/documents dimatikan seperti GeoNode 5.0.3,
+      sehingga jalur doc_url (SSRF, GHSA-hw9r-6m78-w6h3) dan file_path (berkas server) lewat API tertutup. Hanya
+      mengubah satu baris di documents/api/views.py; unggah dokumen lewat UI (/documents/upload) tetap jalan.
 
 Pengecualian alamat untuk K2 (mis. layanan WMS di jaringan kantor): variabel lingkungan GEOMDB_URL_TEPERCAYA,
 daftar host atau host:port dipisah koma.
@@ -23,9 +28,9 @@ import socket
 import subprocess
 from html import escape
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
-VERSI = "1"
+VERSI = "3"
 
 # ── K1: ogr2ogr tanpa shell ──────────────────────────────────────────────────────────────────────────────────────
 
@@ -295,6 +300,22 @@ def bersihkan_html(teks):
     p.feed(teks)
     hasil = p.hasil()
     return hasil if p.berubah else teks
+
+
+def kutip_url(nilai):
+    """Nilai parameter URL ter-encode penuh: hanya huruf, angka, - . _ ~ dan %XX, dan tetap dibaca sama oleh
+    server."""
+    return quote(str(nilai), safe="")
+
+
+def di_dalam_folder(folder, berkas):
+    """K5: True bila `berkas` (setelah symlink & ../ diurai) berada di dalam `folder`. Setara perbaikan resmi GeoNode
+    5.0.3 di assets/local.py; jalur absolut dan ../ di depan (yang lolos cek "/../" lama) ditolak."""
+    try:
+        akar = os.path.realpath(folder)
+        return os.path.commonpath([akar, os.path.realpath(berkas)]) == akar
+    except (TypeError, ValueError):  # jalur kosong / campuran absolut-relatif
+        return False
 
 
 def bersihkan_resource(instance):
